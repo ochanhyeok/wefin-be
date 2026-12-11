@@ -6,7 +6,7 @@ import com.solv.wefin.domain.trading.market.dto.TradeResponse;
 import com.solv.wefin.domain.trading.market.dto.WebSocketMessageType;
 import com.solv.wefin.domain.trading.market.service.CandleGenerator;
 import com.solv.wefin.domain.trading.market.service.MarketService;
-import com.solv.wefin.domain.trading.matching.service.LimitOrderMatchingService;
+import com.solv.wefin.domain.trading.matching.service.LimitOrderMatchingDispatcher;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -42,7 +42,7 @@ class HantuWebSocketClientTest {
     @Mock
     private CandleGenerator candleGenerator;
     @Mock
-    private LimitOrderMatchingService limitOrderMatchingService;
+    private LimitOrderMatchingDispatcher limitOrderMatchingDispatcher;
 
     private HantuWebSocketClient client;
 
@@ -55,7 +55,7 @@ class HantuWebSocketClientTest {
                 messagingTemplate,
                 marketService,
                 candleGenerator,
-                limitOrderMatchingService
+                limitOrderMatchingDispatcher
         );
     }
 
@@ -108,6 +108,8 @@ class HantuWebSocketClientTest {
                         && p.lowPrice().equals(new BigDecimal("96300"))
                 )
         );
+        // 매칭은 수신 스레드에서 하지 않고 디스패처 큐로 넘긴다
+        verify(limitOrderMatchingDispatcher).submit(eq("005930"), argThat(p -> p.compareTo(new BigDecimal("97500")) == 0));
     }
 
     @Test

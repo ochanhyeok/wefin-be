@@ -1,188 +1,70 @@
 package com.solv.wefin.domain.trading.matching.service;
 
-import com.solv.wefin.domain.trading.ledger.service.CashLedgerService;
-import com.solv.wefin.domain.trading.ledger.entity.CashLedgerType;
-import com.solv.wefin.domain.trading.account.entity.VirtualAccount;
-import com.solv.wefin.domain.trading.account.service.VirtualAccountService;
-import com.solv.wefin.domain.trading.common.StockInfoProvider;
-import com.solv.wefin.domain.trading.common.TradingConstants;
-import com.solv.wefin.domain.trading.matching.event.OrderMatchedEvent;
-import com.solv.wefin.domain.trading.order.entity.Order;
-import com.solv.wefin.domain.trading.order.entity.OrderSide;
-import com.solv.wefin.domain.trading.order.entity.OrderStatus;
-import com.solv.wefin.domain.trading.order.entity.OrderType;
-import com.solv.wefin.domain.trading.order.repository.OrderRepository;
-import com.solv.wefin.domain.trading.portfolio.service.PortfolioService;
-import com.solv.wefin.domain.trading.stock.entity.Stock;
-import com.solv.wefin.domain.trading.trade.service.TradeService;
-
-import lombok.RequiredArgsConstructor;
-import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.time.OffsetDateTime;
 import java.util.List;
 
+import org.springframework.stereotype.Service;
 
+import com.solv.wefin.domain.trading.common.StockInfoProvider;
+import com.solv.wefin.domain.trading.order.repository.OrderRepository;
+import com.solv.wefin.domain.trading.stock.entity.Stock;
+
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+
+/**
+ * 시세 틱 하나에 대해 체결 가능한 지정가 주문을 찾아 한 건씩 체결한다.
+ *
+ * <p>틱 전체를 트랜잭션 하나로 묶지 않는다. 예전에는 한 종목의 대기 주문을 모두 잠그고 한 트랜잭션에서 처리해서,
+ * 한 건이 실패하면 그 틱의 체결이 모두 롤백됐고 같은 주문이 매 틱 같은 자리에서 실패하면 그 종목 체결이 계속 막혔다.
+ * 지금은 실패한 주문만 롤백되고 로그를 남긴 뒤 다음 주문으로 넘어간다.</p>
+ */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class LimitOrderMatchingService {
 
     private final StockInfoProvider stockInfoProvider;
     private final OrderRepository orderRepository;
-    private final TradeService tradeService;
-    private final ApplicationEventPublisher eventPublisher;
-    private final VirtualAccountService virtualAccountService;
-    private final PortfolioService portfolioService;
-    private final CashLedgerService cashLedgerService;
+    private final LimitOrderFillService fillService;
+
+    /** 지금 받은 틱으로 매칭한다. */
+    public MatchResult matchLimitOrders(String stockCode, BigDecimal currentPrice) {
+        return matchLimitOrders(stockCode, currentPrice, OffsetDateTime.now());
+    }
 
     /**
-     * 지정가 주문을 체결 처리한다.
+     * @param tickReceivedAt 틱을 받은 시각. 이 시각 뒤에 생성·정정된 주문은 이 틱으로 체결하지 않는다.
+     *                       큐에서 기다린 틱이 그 사이 들어온 주문을 지난 가격으로 체결하지 않게 하려는 것이다.
      */
-    @Transactional
-    public void matchLimitOrders(String stockCode, BigDecimal currentPrice) {
+    public MatchResult matchLimitOrders(String stockCode, BigDecimal currentPrice, OffsetDateTime tickReceivedAt) {
         Stock stock = stockInfoProvider.getStockByCode(stockCode);
-        List<Order> orders = getFilteredLimitOrderList(stock.getId(), currentPrice);
+        List<Long> orderIds = orderRepository.findMatchableLimitOrderIds(stock.getId(), currentPrice, tickReceivedAt);
 
-        for (Order order : orders) {
-            if (order.getSide().equals(OrderSide.BUY)) {
-                matchBuyOrder(order, stock, currentPrice);
-            } else if (order.getSide().equals(OrderSide.SELL)) {
-                matchSellOrder(order, stock, currentPrice);
+        int filled = 0;
+        int skipped = 0;
+        int failed = 0;
+        for (Long orderId : orderIds) {
+            try {
+                if (fillService.fill(orderId, stock, currentPrice, tickReceivedAt)) {
+                    filled++;
+                } else {
+                    skipped++;
+                }
+            } catch (Exception e) {
+                failed++;
+                log.error("지정가 체결 실패, 다음 주문으로 진행: orderId={}, stockCode={}, price={}",
+                        orderId, stockCode, currentPrice, e);
             }
         }
-    }
-
-    private void matchBuyOrder(Order order, Stock stock, BigDecimal currentPrice) {
-        int matchedQuantity = order.getQuantity() - order.getFilledQuantity();
-
-        // 실제 거래 금액/수수료 (체결가 기준)
-        BigDecimal actualCost = currentPrice.multiply(BigDecimal.valueOf(matchedQuantity));
-        BigDecimal actualFee = actualCost
-                .multiply(TradingConstants.FEE_RATE)
-                .setScale(0, RoundingMode.DOWN);
-
-        // 묶여있던 해당 몫 (주문가 기준)
-        BigDecimal reservedCost = order.getRequestPrice()
-                .multiply(BigDecimal.valueOf(matchedQuantity));
-        BigDecimal reservedFee = reservedCost
-                .multiply(TradingConstants.FEE_RATE)
-                .setScale(0, RoundingMode.DOWN);
-
-        // 차액 환급 (requestPrice ≥ currentPrice 이므로 항상 ≥ 0)
-        BigDecimal refund = reservedCost.add(reservedFee)
-                .subtract(actualCost).subtract(actualFee);
-
-        VirtualAccount account = virtualAccountService.getAccountWithLock(
-                order.getVirtualAccountId());
-        if (refund.compareTo(BigDecimal.ZERO) > 0) {
-            account.deposit(refund);
-            cashLedgerService.record(order.getVirtualAccountId(), CashLedgerType.LIMIT_BUY_FILL_REFUND, refund,
-                    order.getOrderId());
-        }
-
-        // 포트폴리오에 실제 보유 증가 (체결가가 새 매입 단가)
-        portfolioService.addHolding(
-                order.getVirtualAccountId(), stock.getId(), matchedQuantity,
-                currentPrice, order.getCurrency()
-        );
-
-        // Trade 생성 (actualFee 사용)
-        tradeService.createBuyTrade(
-                order.getOrderId(), order.getVirtualAccountId(), stock.getId(),
-                matchedQuantity, currentPrice, actualCost, actualFee,
-                order.getCurrency(), order.getExchangeRate()
-        );
-
-        order.fillPartially(matchedQuantity);
-        OffsetDateTime matchedAt = OffsetDateTime.now();
-
-        eventPublisher.publishEvent(OrderMatchedEvent.ofBuy(
-                account.getUserId(), OrderType.LIMIT, order.getOrderNo(), stock.getStockCode(), stock.getStockName(),
-                matchedQuantity, currentPrice, actualFee, account.getBalance(), matchedAt
-        ));
-    }
-
-    private void matchSellOrder(Order order, Stock stock, BigDecimal currentPrice) {
-        int matchedQuantity = order.getQuantity() - order.getFilledQuantity();
-
-        // 실제 거래 금액/수수료/세금 (체결가 기준)
-        BigDecimal actualAmount = currentPrice.multiply(BigDecimal.valueOf(matchedQuantity));
-        BigDecimal actualFee = actualAmount
-                .multiply(TradingConstants.FEE_RATE)
-                .setScale(0, RoundingMode.DOWN);
-        BigDecimal actualTax = actualAmount
-                .multiply(TradingConstants.TAX_RATE)
-                .setScale(0, RoundingMode.DOWN);
-
-        // 실현손익 = (체결가 - 주문 생성 시점의 avgPrice 스냅샷) × 수량
-        BigDecimal realizedProfit = currentPrice
-                .subtract(order.getReservedAvgPrice())
-                .multiply(BigDecimal.valueOf(matchedQuantity));
-
-        // 매도 대금에서 수수료/세금 차감 후 계좌 입금
-        BigDecimal netDeposit = actualAmount.subtract(actualFee).subtract(actualTax);
-
-        VirtualAccount account = virtualAccountService.getAccountWithLock(
-                order.getVirtualAccountId());
-        account.deposit(netDeposit);
-        cashLedgerService.record(order.getVirtualAccountId(), CashLedgerType.LIMIT_SELL_FILL, netDeposit,
-                order.getOrderId());
-        account.addProfit(realizedProfit);
-
-        // 포트폴리오는 건드리지 않음 (생성 시점에 이미 deductQuantity 완료)
-
-        tradeService.createSellTrade(
-                order.getOrderId(), order.getVirtualAccountId(), stock.getId(),
-                matchedQuantity, currentPrice, actualAmount, actualFee, actualTax,
-                realizedProfit, order.getCurrency(), order.getExchangeRate()
-        );
-
-        order.fillPartially(matchedQuantity);
-        OffsetDateTime matchedAt = OffsetDateTime.now();
-
-        eventPublisher.publishEvent(OrderMatchedEvent.ofSell(
-                account.getUserId(), OrderType.LIMIT, order.getOrderNo(), stock.getStockCode(), stock.getStockName(),
-                matchedQuantity, currentPrice, actualFee, actualTax,
-                realizedProfit, account.getBalance(), matchedAt
-        ));
+        return new MatchResult(filled, skipped, failed);
     }
 
     /**
-     * 매수/매도 조건에 맞는 주문을 필터링한다.
+     * @param skipped 다른 트랜잭션이 잡고 있었거나 그 사이 상태·가격이 바뀌어 이번 틱에 건너뛴 수
+     * @param failed  예외로 롤백된 수. 다음 틱에 다시 시도된다
      */
-    private List<Order> getFilteredLimitOrderList(Long stockId, BigDecimal currentPrice) {
-        List<Order> orders = getLimitOrderList(stockId);
-
-        return orders.stream()
-                .filter(order -> {
-                    if (order.getSide() == OrderSide.BUY) {
-                        return currentPrice.compareTo(order.getRequestPrice()) <= 0;
-                    } else {
-                        return currentPrice.compareTo(order.getRequestPrice()) >= 0;
-                    }
-                })
-                .toList();
+    public record MatchResult(int filled, int skipped, int failed) {
     }
-
-    /**
-     * PENDING/PARTIAL 지정가 주문을 비관적 쓰기 락으로 조회한다.
-     *
-     * <p>동시 WebSocket 틱에서 같은 주문을 이중 체결하는 TOCTOU 경쟁과,
-     * 매칭 도중 유저의 취소/수정 경로(findByOrderNoForUpdate)가 개입하는
-     * race condition을 차단하기 위해 FOR UPDATE 조회를 사용한다.
-     */
-    private List<Order> getLimitOrderList(Long stockId) {
-        return orderRepository.findAllByStatusInAndOrderTypeAndStockIdForUpdate(
-                List.of(OrderStatus.PENDING, OrderStatus.PARTIAL),
-                OrderType.LIMIT,
-                stockId
-        );
-    }
-
-
-
 }

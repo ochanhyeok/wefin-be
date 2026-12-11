@@ -33,7 +33,7 @@ import org.testcontainers.utility.DockerImageName;
  * 운영 코드와 <b>같은 모양의 쿼리</b>를 인덱스 전략별로 측정한다.</p>
  *
  * <ul>
- *   <li>실험 1 지정가 매칭: {@code OrderRepository.findAllByStatusInAndOrderTypeAndStockIdForUpdate} (FOR UPDATE 포함)</li>
+ *   <li>실험 1 지정가 매칭: {@code OrderRepository.findAllByStatusInAndOrderTypeAndStockIdForUpdate} (FOR UPDATE 포함, 2026-12 ADR 0005에서 주문 ID 조회 + 건별 잠금으로 바뀜)</li>
  *   <li>실험 2 체결내역 첫 페이지: {@code TradeRepositoryImpl.searchTrades} (커서 없음, LIMIT size+1)</li>
  *   <li>실험 3 일일 랭킹: {@code RankingQueryRepositoryImpl.findDailySellAggregates} (KST 하루 범위)</li>
  * </ul>
