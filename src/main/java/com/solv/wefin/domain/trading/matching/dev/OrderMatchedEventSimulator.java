@@ -77,7 +77,7 @@ public class OrderMatchedEventSimulator {
 
 		if (order.getSide() == OrderSide.BUY) {
 			return OrderMatchedEvent.ofBuy(
-				order.getOrderType(),
+				account.getUserId(), order.getOrderType(),
 				order.getOrderNo(),
 				stock.getStockCode(),
 				stock.getStockName(),
@@ -90,7 +90,7 @@ public class OrderMatchedEventSimulator {
 		}
 
 		return OrderMatchedEvent.ofSell(
-			order.getOrderType(),
+			account.getUserId(), order.getOrderType(),
 			order.getOrderNo(),
 			stock.getStockCode(),
 			stock.getStockName(),

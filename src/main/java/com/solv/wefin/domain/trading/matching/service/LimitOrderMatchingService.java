@@ -101,7 +101,7 @@ public class LimitOrderMatchingService {
         OffsetDateTime matchedAt = OffsetDateTime.now();
 
         eventPublisher.publishEvent(OrderMatchedEvent.ofBuy(
-                OrderType.LIMIT, order.getOrderNo(), stock.getStockCode(), stock.getStockName(),
+                account.getUserId(), OrderType.LIMIT, order.getOrderNo(), stock.getStockCode(), stock.getStockName(),
                 matchedQuantity, currentPrice, actualFee, account.getBalance(), matchedAt
         ));
     }
@@ -145,7 +145,7 @@ public class LimitOrderMatchingService {
         OffsetDateTime matchedAt = OffsetDateTime.now();
 
         eventPublisher.publishEvent(OrderMatchedEvent.ofSell(
-                OrderType.LIMIT, order.getOrderNo(), stock.getStockCode(), stock.getStockName(),
+                account.getUserId(), OrderType.LIMIT, order.getOrderNo(), stock.getStockCode(), stock.getStockName(),
                 matchedQuantity, currentPrice, actualFee, actualTax,
                 realizedProfit, account.getBalance(), matchedAt
         ));

@@ -23,6 +23,7 @@ AI 금융 뉴스 브리핑 및 모의 투자 서비스 백엔드 시스템
 | 주문 멱등성 재설계 | 계좌 단위 멱등키, 같은 키에 다른 요청이면 422, 완료된 요청엔 저장한 첫 응답 반환, 거절(4xx)·장애(5xx) 구분, 60초 선점 만료와 펜싱 토큰 | [ADR 0001](docs/adr/0001-order-idempotency.md) · [PR #3](https://github.com/ochanhyeok/wefin-be/pull/3) |
 | 현금 원장과 일일 대사 | 잔고를 바꾸는 10개 경로를 원장에 기록, 계좌·주문 대사, 배치의 동시 실행·중단·실패 처리, 불일치는 관리자가 조정 항목으로 보정 | [ADR 0002](docs/adr/0002-cash-ledger-reconciliation.md) · [PR #4](https://github.com/ochanhyeok/wefin-be/pull/4) |
 | 외부 시세 API 장애 격리 | 트랜잭션 밖 조회, 타임아웃, 서킷 브레이커. 한투 무응답 시 무관한 조회 최대 4,896ms → 30ms | [ADR 0003](docs/adr/0003-market-api-isolation.md) · [PR #5](https://github.com/ochanhyeok/wefin-be/pull/5) |
+| 체결 알림 outbox | 체결과 같은 트랜잭션에 기록, 폴링 릴레이(SKIP LOCKED), eventId로 중복 거름. 커밋 전 서버 종료·동시 릴레이 테스트 | [ADR 0004](docs/adr/0004-order-matched-outbox.md) · [PR #32](https://github.com/ochanhyeok/wefin-be/pull/32) |
 
 ```bash
 ./gradlew test        # 933개, Docker 필요 (Testcontainers PostgreSQL·Redis)
