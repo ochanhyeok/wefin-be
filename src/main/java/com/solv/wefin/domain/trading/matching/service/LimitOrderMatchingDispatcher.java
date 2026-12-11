@@ -1,6 +1,7 @@
 package com.solv.wefin.domain.trading.matching.service;
 
 import java.math.BigDecimal;
+import java.time.OffsetDateTime;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -54,17 +55,18 @@ public class LimitOrderMatchingDispatcher {
 
 	/** 수신 스레드에서 호출한다. 큐에 넣고 바로 돌아온다. */
 	public void submit(String stockCode, BigDecimal price) {
+		OffsetDateTime receivedAt = OffsetDateTime.now();   // 큐에서 기다린 시간과 상관없이 받은 시각 기준으로 체결 대상을 정한다
 		try {
-			workerFor(stockCode).execute(() -> run(stockCode, price));
+			workerFor(stockCode).execute(() -> run(stockCode, price, receivedAt));
 		} catch (RejectedExecutionException e) {
 			long total = dropped.incrementAndGet();
 			log.warn("매칭 큐가 가득 차 틱을 버림: stockCode={}, price={}, 누적 {}건", stockCode, price, total);
 		}
 	}
 
-	private void run(String stockCode, BigDecimal price) {
+	private void run(String stockCode, BigDecimal price, OffsetDateTime receivedAt) {
 		try {
-			matchingService.matchLimitOrders(stockCode, price);
+			matchingService.matchLimitOrders(stockCode, price, receivedAt);
 		} catch (Exception e) {
 			log.error("지정가 매칭 실패: stockCode={}", stockCode, e);
 		}

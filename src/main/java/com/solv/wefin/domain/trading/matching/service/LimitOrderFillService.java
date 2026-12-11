@@ -45,9 +45,9 @@ public class LimitOrderFillService {
      *         정정으로 가격 조건이 바뀌었으면 false
      */
     @Transactional
-    public boolean fill(Long orderId, Stock stock, BigDecimal currentPrice) {
+    public boolean fill(Long orderId, Stock stock, BigDecimal currentPrice, OffsetDateTime tickReceivedAt) {
         Order order = orderRepository.lockForMatching(orderId).orElse(null);
-        if (order == null || !isMatchable(order, currentPrice)) {
+        if (order == null || !isMatchable(order, currentPrice, tickReceivedAt)) {
             return false;
         }
         if (order.getSide() == OrderSide.BUY) {
@@ -59,9 +59,12 @@ public class LimitOrderFillService {
     }
 
     /** ID 를 고른 뒤 잠그기 전에 사용자가 가격을 정정했을 수 있어, 잠근 뒤 다시 확인한다 */
-    static boolean isMatchable(Order order, BigDecimal currentPrice) {
+    static boolean isMatchable(Order order, BigDecimal currentPrice, OffsetDateTime tickReceivedAt) {
         if (order.getOrderType() != OrderType.LIMIT || order.getRequestPrice() == null) {
             return false;
+        }
+        if (order.getUpdatedAt() != null && order.getUpdatedAt().isAfter(tickReceivedAt)) {
+            return false;   // 틱을 받은 뒤 생성·정정된 주문
         }
         int cmp = currentPrice.compareTo(order.getRequestPrice());
         return order.getSide() == OrderSide.BUY ? cmp <= 0 : cmp >= 0;

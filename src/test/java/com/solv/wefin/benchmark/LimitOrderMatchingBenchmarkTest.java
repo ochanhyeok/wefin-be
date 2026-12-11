@@ -13,6 +13,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -134,16 +137,17 @@ class LimitOrderMatchingBenchmarkTest extends IntegrationTestBase {
 
 	/**
 	 * 체결 가능한 주문 N건을 처리하는 틱이 도는 중에, 체결 조건과 무관한(가격이 먼) 다른 사용자의 주문을 취소한다.
-	 * 취소가 틱이 끝날 때까지 기다리는지 본다. 5번 반복한다.
+	 * 틱이 orders 행 잠금을 쥔 것을 pg_locks 로 확인한 뒤 취소를 시작하고, 취소가 시작될 때 틱이 아직 돌고 있던 표본만 센다.
 	 */
 	@Test
 	void 틱_처리_중_무관한_주문_취소() throws Exception {
 		int matchable = 300;
 		List<Long> tickMs = new ArrayList<>();
 		List<Long> cancelMs = new ArrayList<>();
+		int discarded = 0;
 		ExecutorService pool = Executors.newSingleThreadExecutor();
 		try {
-			for (int round = 0; round < 5; round++) {
+			for (int round = 0; round < 6; round++) {
 				for (int i = 0; i < matchable; i++) {
 					limitOrderService.buyLimit(createAccount(), stockId, 1, TICK_PRICE);
 				}
@@ -151,29 +155,38 @@ class LimitOrderMatchingBenchmarkTest extends IntegrationTestBase {
 				UUID far = limitOrderService.buyLimit(other, stockId, 1, new BigDecimal("50000")).order().getOrderNo();
 
 				long tickStart = System.nanoTime();
-				Future<?> tick = pool.submit(() -> matchingService.matchLimitOrders(STOCK_CODE, TICK_PRICE));
-				Thread.sleep(50);   // 틱이 시작돼 주문을 잡은 뒤
+				Future<?> tick = pool.submit(() -> match(STOCK_CODE));
+				boolean overlapped = waitUntilMatchingHoldsOrderLock(tick);
 				long cancelStart = System.nanoTime();
+				overlapped &= !tick.isDone();
 				orderService.cancelOrder(other, far);
-				cancelMs.add(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart));
+				long cancel = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - cancelStart);
 				tick.get(60, TimeUnit.SECONDS);
-				tickMs.add(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tickStart));
+				long tickTook = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - tickStart);
 				if (filledCount() != matchable) {
 					throw new IllegalStateException("체결 수 불일치: " + filledCount());
+				}
+				if (round > 0 && overlapped) {   // 첫 회차는 워밍업
+					cancelMs.add(cancel);
+					tickMs.add(tickTook);
+				} else if (round > 0) {
+					discarded++;
 				}
 				cleanUp();
 			}
 		} finally {
 			pool.shutdownNow();
 		}
-		report.add("- 체결 가능 " + matchable + "건 틱 처리 중 무관한 주문 취소 (5회): 취소 소요 중앙값 " + median(cancelMs)
-			+ "ms / 최대 " + Collections.max(cancelMs) + "ms, 틱 처리 중앙값 " + median(tickMs) + "ms "
-			+ "(초당 약 " + (matchable * 1000L / Math.max(1, median(tickMs))) + "건)\n");
+		report.add("- 체결 가능 " + matchable + "건 틱 처리 중 무관한 주문 취소 (틱이 잠금을 쥔 뒤 시작한 표본 " + cancelMs.size()
+			+ "개, 겹치지 않아 뺀 표본 " + discarded + "개): 취소 소요 중앙값 " + median(cancelMs)
+			+ "ms / 최대 " + Collections.max(cancelMs) + "ms, 틱 처리 중앙값 " + median(tickMs) + "ms\n");
 	}
 
 	/**
 	 * 수신과 처리를 나눠 종목별 워커가 동시에 돈다고 가정한다. 계좌 10개가 두 종목에 지정가 매수를 걸어 두는데,
-	 * 종목 A 는 계좌 1→10, 종목 B 는 10→1 순서로 주문이 쌓여 있다. 두 종목 틱을 동시에 처리하고 20번 반복한다.
+	 * 종목 A 는 계좌 1→10, 종목 B 는 10→1 순서로 주문이 쌓여 있다. 두 종목 틱을 latch 로 함께 출발시키고 20번 반복한다.
+	 * 데드락은 두 버전 모두 PostgreSQL 통계(pg_stat_database.deadlocks)의 증가분으로 센다. 변경 후 코드는 체결 실패를
+	 * 안에서 잡아 MatchResult.failed 로 돌려주므로, 호출자까지 올라온 예외 수만으로는 비교할 수 없다.
 	 */
 	@Test
 	void 두_종목_틱_동시_처리() throws Exception {
@@ -182,9 +195,11 @@ class LimitOrderMatchingBenchmarkTest extends IntegrationTestBase {
 		Long otherStockId = jdbcTemplate.queryForObject("SELECT stock_id FROM stock WHERE stock_code = ?", Long.class, otherCode);
 		int rounds = 20;
 		int accounts = 10;
-		int tickErrors = 0;
-		java.util.Map<String, Integer> causes = new java.util.TreeMap<>();
+		int tickExceptions = 0;
+		int fillFailures = 0;
+		int overlappedRounds = 0;
 		long expected = 0;
+		long deadlocksBefore = deadlocks();
 		ExecutorService pool = Executors.newFixedThreadPool(2);
 		try {
 			for (int round = 0; round < rounds; round++) {
@@ -199,29 +214,80 @@ class LimitOrderMatchingBenchmarkTest extends IntegrationTestBase {
 					limitOrderService.buyLimit(ids.get(i), otherStockId, 1, TICK_PRICE);
 				}
 				expected += accounts * 2L;
-				Future<?> a = pool.submit(() -> matchingService.matchLimitOrders(STOCK_CODE, TICK_PRICE));
-				Future<?> b = pool.submit(() -> matchingService.matchLimitOrders(otherCode, TICK_PRICE));
-				for (Future<?> f : List.of(a, b)) {
-					try {
-						f.get(60, TimeUnit.SECONDS);
-					} catch (java.util.concurrent.ExecutionException e) {
-						tickErrors++;
-						Throwable root = e;
-						while (root.getCause() != null) {
-							root = root.getCause();
+				CountDownLatch go = new CountDownLatch(1);
+				long[][] spans = new long[2][2];
+				List<Future<Object>> futures = new ArrayList<>();
+				String[] codes = {STOCK_CODE, otherCode};
+				for (int k = 0; k < 2; k++) {
+					int idx = k;
+					futures.add(pool.submit(() -> {
+						go.await();
+						spans[idx][0] = System.nanoTime();
+						try {
+							return match(codes[idx]);
+						} finally {
+							spans[idx][1] = System.nanoTime();
 						}
-						String msg = String.valueOf(root.getMessage());
-						String key = msg.contains("deadlock detected") ? "deadlock detected" : root.getClass().getSimpleName();
-						causes.merge(key, 1, Integer::sum);
+					}));
+				}
+				go.countDown();
+				for (Future<Object> f : futures) {
+					try {
+						fillFailures += failedOf(f.get(60, TimeUnit.SECONDS));
+					} catch (java.util.concurrent.ExecutionException e) {
+						tickExceptions++;
 					}
+				}
+				if (Math.max(spans[0][0], spans[1][0]) < Math.min(spans[0][1], spans[1][1])) {
+					overlappedRounds++;
 				}
 			}
 		} finally {
 			pool.shutdownNow();
 		}
-		report.add("- 두 종목 틱 동시 처리, 계좌 잠금 순서가 엇갈리게 (" + rounds + "회, 틱 " + rounds * 2 + "개): 예외로 끝난 틱 "
-			+ tickErrors + "개 " + causes + ", 마지막 회차까지 체결 " + filledCount() + "/" + expected
-			+ " (실패한 틱의 주문은 다음 회차 틱에서 체결됨)\n");
+		Thread.sleep(1500);   // 각 백엔드가 쌓아 둔 통계가 공유 메모리로 반영될 시간
+		long deadlockCount = deadlocks() - deadlocksBefore;
+		report.add("- 두 종목 틱 동시 처리, 계좌 잠금 순서가 엇갈리게 (" + rounds + "회 중 실제로 겹친 회차 " + overlappedRounds
+			+ "): PostgreSQL 데드락 " + deadlockCount + "건, 예외로 끝난 틱 " + tickExceptions + "개, 틱 안에서 실패한 체결 "
+			+ fillFailures + "건, 마지막 회차까지 체결 " + filledCount() + "/" + expected + "\n");
+	}
+
+	/** 두 버전 모두에서 컴파일되도록 반사로 부른다. 변경 전은 void, 변경 후는 MatchResult 를 돌려준다 */
+	private Object match(String code) throws Exception {
+		Method m = LimitOrderMatchingService.class.getMethod("matchLimitOrders", String.class, BigDecimal.class);
+		try {
+			return m.invoke(matchingService, code, TICK_PRICE);
+		} catch (InvocationTargetException e) {
+			throw e.getCause() instanceof Exception ex ? ex : e;
+		}
+	}
+
+	private static int failedOf(Object result) throws Exception {
+		if (result == null) {
+			return 0;
+		}
+		return (int) result.getClass().getMethod("failed").invoke(result);
+	}
+
+	private long deadlocks() {
+		jdbcTemplate.execute("SELECT pg_stat_clear_snapshot()");
+		Long n = jdbcTemplate.queryForObject(
+			"SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()", Long.class);
+		return n == null ? 0 : n;
+	}
+
+	/** 매칭 쪽 커넥션이 orders 에 행 잠금(RowShareLock)을 쥔 것을 확인한다. 틱이 먼저 끝나면 false */
+	private boolean waitUntilMatchingHoldsOrderLock(Future<?> tick) throws InterruptedException {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		while (System.nanoTime() < deadline && !tick.isDone()) {
+			Long held = jdbcTemplate.queryForObject("SELECT count(*) FROM pg_locks l JOIN pg_class c ON l.relation = c.oid "
+				+ "WHERE c.relname = 'orders' AND l.mode = 'RowShareLock' AND l.granted AND l.pid <> pg_backend_pid()", Long.class);
+			if (held != null && held > 0) {
+				return true;
+			}
+			Thread.sleep(1);
+		}
+		return false;
 	}
 
 	private long filledCount() {

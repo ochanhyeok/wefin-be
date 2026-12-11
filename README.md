@@ -24,7 +24,7 @@ AI 금융 뉴스 브리핑 및 모의 투자 서비스 백엔드 시스템
 | 현금 원장과 일일 대사 | 잔고를 바꾸는 10개 경로를 원장에 기록, 계좌·주문 대사, 배치의 동시 실행·중단·실패 처리, 불일치는 관리자가 조정 항목으로 보정 | [ADR 0002](docs/adr/0002-cash-ledger-reconciliation.md) · [PR #4](https://github.com/ochanhyeok/wefin-be/pull/4) |
 | 외부 시세 API 장애 격리 | 트랜잭션 밖 조회, 타임아웃, 서킷 브레이커. 한투 무응답 시 무관한 조회 최대 4,896ms → 30ms | [ADR 0003](docs/adr/0003-market-api-isolation.md) · [PR #5](https://github.com/ochanhyeok/wefin-be/pull/5) |
 | 체결 알림 outbox | 체결과 같은 트랜잭션에 기록, 폴링 릴레이(SKIP LOCKED), eventId로 중복 거름. 커밋 전 서버 종료·동시 릴레이 테스트 | [ADR 0004](docs/adr/0004-order-matched-outbox.md) · [PR #32](https://github.com/ochanhyeok/wefin-be/pull/32) |
-| 지정가 매칭 구조 변경 (원 구현은 팀원) | 주문 단위 트랜잭션, 체결할 주문만 건별 잠금(SKIP LOCKED), 수신과 처리 분리. 이상 주문 1건 섞인 틱 0/50 → 49/50 체결, 틱 중 무관한 주문 취소 약 2.0~2.6초 → 6ms, 병렬 처리 시 데드락 11/40 → 0 | [ADR 0005](docs/adr/0005-limit-order-matching-per-order.md) · [PR #33](https://github.com/ochanhyeok/wefin-be/pull/33) |
+| 지정가 매칭 구조 변경 (원 구현은 팀원) | 주문 단위 트랜잭션, 체결할 주문만 건별 잠금(SKIP LOCKED), 수신과 처리 분리. 이상 주문 1건 섞인 틱 0/50 → 49/50 체결, 틱 중 무관한 주문 취소 2,306ms → 5ms, 병렬 처리 시 PostgreSQL 데드락 11건 → 0 | [ADR 0005](docs/adr/0005-limit-order-matching-per-order.md) · [PR #33](https://github.com/ochanhyeok/wefin-be/pull/33) |
 
 ```bash
 ./gradlew test        # 933개, Docker 필요 (Testcontainers PostgreSQL·Redis)

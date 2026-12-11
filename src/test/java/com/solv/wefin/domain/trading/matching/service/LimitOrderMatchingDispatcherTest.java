@@ -31,7 +31,7 @@ class LimitOrderMatchingDispatcherTest {
 		dispatcher = new LimitOrderMatchingDispatcher(matchingService, 2, 100);
 		CountDownLatch release = new CountDownLatch(1);
 		CountDownLatch done = new CountDownLatch(1);
-		given(matchingService.matchLimitOrders(anyString(), any())).willAnswer(inv -> {
+		given(matchingService.matchLimitOrders(anyString(), any(), any())).willAnswer(inv -> {
 			release.await(5, TimeUnit.SECONDS);
 			done.countDown();
 			return null;
@@ -51,7 +51,7 @@ class LimitOrderMatchingDispatcherTest {
 		dispatcher = new LimitOrderMatchingDispatcher(matchingService, 4, 1000);
 		List<BigDecimal> seen = new CopyOnWriteArrayList<>();
 		CountDownLatch all = new CountDownLatch(200);
-		given(matchingService.matchLimitOrders(eq("005930"), any())).willAnswer(inv -> {
+		given(matchingService.matchLimitOrders(eq("005930"), any(), any())).willAnswer(inv -> {
 			seen.add(inv.getArgument(1));
 			all.countDown();
 			return null;
@@ -72,11 +72,11 @@ class LimitOrderMatchingDispatcherTest {
 		String other = codeOnDifferentWorker(slow);
 		CountDownLatch release = new CountDownLatch(1);
 		CountDownLatch otherDone = new CountDownLatch(1);
-		given(matchingService.matchLimitOrders(eq(slow), any())).willAnswer(inv -> {
+		given(matchingService.matchLimitOrders(eq(slow), any(), any())).willAnswer(inv -> {
 			release.await(5, TimeUnit.SECONDS);
 			return null;
 		});
-		given(matchingService.matchLimitOrders(eq(other), any())).willAnswer(inv -> {
+		given(matchingService.matchLimitOrders(eq(other), any(), any())).willAnswer(inv -> {
 			otherDone.countDown();
 			return null;
 		});
@@ -93,7 +93,7 @@ class LimitOrderMatchingDispatcherTest {
 		dispatcher = new LimitOrderMatchingDispatcher(matchingService, 1, 2);
 		CountDownLatch running = new CountDownLatch(1);
 		CountDownLatch release = new CountDownLatch(1);
-		given(matchingService.matchLimitOrders(anyString(), any())).willAnswer(inv -> {
+		given(matchingService.matchLimitOrders(anyString(), any(), any())).willAnswer(inv -> {
 			running.countDown();
 			release.await(5, TimeUnit.SECONDS);
 			return null;
@@ -113,7 +113,7 @@ class LimitOrderMatchingDispatcherTest {
 	void 매칭이_예외를_던져도_워커는_다음_틱을_처리한다() throws Exception {
 		dispatcher = new LimitOrderMatchingDispatcher(matchingService, 1, 10);
 		CountDownLatch second = new CountDownLatch(1);
-		given(matchingService.matchLimitOrders(anyString(), any()))
+		given(matchingService.matchLimitOrders(anyString(), any(), any()))
 			.willThrow(new IllegalStateException("boom"))
 			.willAnswer(inv -> {
 				second.countDown();

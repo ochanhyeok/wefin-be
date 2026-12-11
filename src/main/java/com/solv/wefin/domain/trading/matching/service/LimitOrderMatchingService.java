@@ -1,6 +1,7 @@
 package com.solv.wefin.domain.trading.matching.service;
 
 import java.math.BigDecimal;
+import java.time.OffsetDateTime;
 import java.util.List;
 
 import org.springframework.stereotype.Service;
@@ -28,16 +29,25 @@ public class LimitOrderMatchingService {
     private final OrderRepository orderRepository;
     private final LimitOrderFillService fillService;
 
+    /** 지금 받은 틱으로 매칭한다. */
     public MatchResult matchLimitOrders(String stockCode, BigDecimal currentPrice) {
+        return matchLimitOrders(stockCode, currentPrice, OffsetDateTime.now());
+    }
+
+    /**
+     * @param tickReceivedAt 틱을 받은 시각. 이 시각 뒤에 생성·정정된 주문은 이 틱으로 체결하지 않는다.
+     *                       큐에서 기다린 틱이 그 사이 들어온 주문을 지난 가격으로 체결하지 않게 하려는 것이다.
+     */
+    public MatchResult matchLimitOrders(String stockCode, BigDecimal currentPrice, OffsetDateTime tickReceivedAt) {
         Stock stock = stockInfoProvider.getStockByCode(stockCode);
-        List<Long> orderIds = orderRepository.findMatchableLimitOrderIds(stock.getId(), currentPrice);
+        List<Long> orderIds = orderRepository.findMatchableLimitOrderIds(stock.getId(), currentPrice, tickReceivedAt);
 
         int filled = 0;
         int skipped = 0;
         int failed = 0;
         for (Long orderId : orderIds) {
             try {
-                if (fillService.fill(orderId, stock, currentPrice)) {
+                if (fillService.fill(orderId, stock, currentPrice, tickReceivedAt)) {
                     filled++;
                 } else {
                     skipped++;

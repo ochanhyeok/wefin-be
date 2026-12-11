@@ -5,8 +5,12 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.BDDMockito.*;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -28,6 +32,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import com.solv.wefin.common.IntegrationTestBase;
 import com.solv.wefin.domain.quest.service.QuestProgressService;
 import com.solv.wefin.domain.trading.account.service.VirtualAccountService;
+import com.solv.wefin.domain.trading.common.TradingConstants;
 import com.solv.wefin.domain.trading.market.service.MarketService;
 import com.solv.wefin.domain.trading.matching.service.LimitOrderMatchingService;
 import com.solv.wefin.domain.trading.matching.service.LimitOrderMatchingService.MatchResult;
@@ -43,6 +48,7 @@ class LimitOrderMatchingTest extends IntegrationTestBase {
 
 	private static final String STOCK_CODE = "005930";
 	private static final BigDecimal PRICE = new BigDecimal("100000");
+	private static final BigDecimal RESERVE_PRICE = new BigDecimal("110000");
 
 	@Autowired
 	private LimitOrderMatchingService matchingService;
@@ -169,6 +175,30 @@ class LimitOrderMatchingTest extends IntegrationTestBase {
 	}
 
 	@Test
+	void 틱을_받은_뒤에_낸_주문은_그_틱의_가격으로_체결하지_않는다() {
+		OffsetDateTime tickReceivedAt = OffsetDateTime.now();   // 큐에서 기다리는 사이에
+		Long orderId = limitOrderService.buyLimit(createAccount(), stockId, 1, PRICE).order().getOrderId();   // 주문이 들어옴
+
+		assertThat(matchingService.matchLimitOrders(STOCK_CODE, PRICE, tickReceivedAt)).isEqualTo(new MatchResult(0, 0, 0));
+		assertThat(status(orderId)).isEqualTo("PENDING");
+
+		assertThat(matchingService.matchLimitOrders(STOCK_CODE, PRICE)).isEqualTo(new MatchResult(1, 0, 0));
+	}
+
+	@Test
+	void 틱을_받은_뒤에_정정한_주문은_그_틱의_가격으로_체결하지_않는다() throws Exception {
+		Long account = createAccount();
+		var order = limitOrderService.buyLimit(account, stockId, 1, new BigDecimal("90000")).order();
+		Thread.sleep(5);
+		OffsetDateTime tickReceivedAt = OffsetDateTime.now();
+		Thread.sleep(5);
+		orderService.modifyOrder(account, order.getOrderNo(), PRICE, 1);   // 틱 뒤에 체결 가능한 가격으로 정정
+
+		assertThat(matchingService.matchLimitOrders(STOCK_CODE, PRICE, tickReceivedAt)).isEqualTo(new MatchResult(0, 0, 0));
+		assertThat(matchingService.matchLimitOrders(STOCK_CODE, PRICE)).isEqualTo(new MatchResult(1, 0, 0));
+	}
+
+	@Test
 	void 취소된_주문은_체결하지_않는다() {
 		Long account = createAccount();
 		UUID orderNo = limitOrderService.buyLimit(account, stockId, 1, PRICE).order().getOrderNo();
@@ -190,10 +220,13 @@ class LimitOrderMatchingTest extends IntegrationTestBase {
 				for (int i = 0; i < accounts; i++) {
 					ids.add(createAccount());
 				}
-				ids.forEach(id -> limitOrderService.buyLimit(id, stockId, 1, PRICE));
+				// 주문가 110,000 > 체결가 100,000 이라 체결마다 같은 계좌에 차액 환불이 일어난다
+				ids.forEach(id -> limitOrderService.buyLimit(id, stockId, 1, RESERVE_PRICE));
 				for (int i = accounts - 1; i >= 0; i--) {
-					limitOrderService.buyLimit(ids.get(i), otherStockId, 1, PRICE);
+					limitOrderService.buyLimit(ids.get(i), otherStockId, 1, RESERVE_PRICE);
 				}
+				Map<Long, BigDecimal> before = new HashMap<>();
+				ids.forEach(id -> before.put(id, balance(id)));
 				CountDownLatch start = new CountDownLatch(1);
 				Future<MatchResult> a = pool.submit(() -> {
 					start.await();
@@ -207,10 +240,38 @@ class LimitOrderMatchingTest extends IntegrationTestBase {
 
 				assertThat(a.get(30, TimeUnit.SECONDS)).isEqualTo(new MatchResult(accounts, 0, 0));
 				assertThat(b.get(30, TimeUnit.SECONDS)).isEqualTo(new MatchResult(accounts, 0, 0));
+
+				// 계좌마다 두 체결의 환불이 모두 반영되고, 종목마다 보유 1주, 체결 내역 1건씩
+				BigDecimal refundPerFill = refund(RESERVE_PRICE, PRICE);
+				for (Long id : ids) {
+					assertThat(balance(id)).isEqualByComparingTo(before.get(id).add(refundPerFill.multiply(BigDecimal.valueOf(2))));
+					assertThat(holding(id, stockId)).isEqualTo(1);
+					assertThat(holding(id, otherStockId)).isEqualTo(1);
+					assertThat(jdbcTemplate.queryForObject(
+						"SELECT count(*) FROM trade WHERE virtual_account_id = ?", Long.class, id)).isEqualTo(2);
+				}
 			}
 		} finally {
 			pool.shutdownNow();
 		}
+	}
+
+	private BigDecimal balance(Long accountId) {
+		return jdbcTemplate.queryForObject("SELECT balance FROM virtual_account WHERE virtual_account_id = ?",
+			BigDecimal.class, accountId);
+	}
+
+	private int holding(Long accountId, Long stock) {
+		Integer q = jdbcTemplate.queryForObject("SELECT COALESCE(SUM(quantity), 0) FROM portfolio "
+			+ "WHERE virtual_account_id = ? AND stock_id = ?", Integer.class, accountId, stock);
+		return q == null ? 0 : q;
+	}
+
+	/** 예약금(주문가 + 수수료) - 실제 비용(체결가 + 수수료). 수수료는 원 단위 절사 */
+	private static BigDecimal refund(BigDecimal reservePrice, BigDecimal fillPrice) {
+		BigDecimal reserveFee = reservePrice.multiply(TradingConstants.FEE_RATE).setScale(0, RoundingMode.DOWN);
+		BigDecimal fillFee = fillPrice.multiply(TradingConstants.FEE_RATE).setScale(0, RoundingMode.DOWN);
+		return reservePrice.add(reserveFee).subtract(fillPrice).subtract(fillFee);
 	}
 
 	private String status(Long orderId) {
