@@ -78,3 +78,8 @@ clustering:
 summary:
   collect:
     cron: "-"
+
+trading:
+  outbox:
+    relay:
+      enabled: false
