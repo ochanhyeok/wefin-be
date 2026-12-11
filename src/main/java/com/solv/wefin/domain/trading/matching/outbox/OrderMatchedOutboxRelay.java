@@ -7,10 +7,11 @@ import org.springframework.messaging.simp.SimpMessagingTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 /**
@@ -25,7 +26,6 @@ import lombok.extern.slf4j.Slf4j;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class OrderMatchedOutboxRelay {
 
 	public static final int BATCH_SIZE = 100;
@@ -34,8 +34,17 @@ public class OrderMatchedOutboxRelay {
 
 	private final OrderMatchedOutboxRepository outboxRepository;
 	private final SimpMessagingTemplate messagingTemplate;
-	private final ObjectMapper objectMapper;
 	private final TransactionTemplate transactionTemplate;
+	/** 금액이 double 을 거치지 않도록 소수는 BigDecimal 로 읽는다 (10000000.01 이 1.000000001E7 로 바뀌지 않게) */
+	private final ObjectReader payloadReader;
+
+	public OrderMatchedOutboxRelay(OrderMatchedOutboxRepository outboxRepository, SimpMessagingTemplate messagingTemplate,
+		TransactionTemplate transactionTemplate, ObjectMapper objectMapper) {
+		this.outboxRepository = outboxRepository;
+		this.messagingTemplate = messagingTemplate;
+		this.transactionTemplate = transactionTemplate;
+		this.payloadReader = objectMapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+	}
 
 	/** @return 이번 실행에서 보낸 건수 */
 	public int relayOnce() {
@@ -60,7 +69,7 @@ public class OrderMatchedOutboxRelay {
 	private boolean send(OrderMatchedOutbox row) {
 		try {
 			// 저장한 JSON 을 그대로 보낸다. 객체로 되돌렸다가 다시 직렬화하면 시각의 오프셋 표기 등이 바뀔 수 있다
-			JsonNode body = objectMapper.readTree(row.getPayload());
+			JsonNode body = payloadReader.readTree(row.getPayload());
 			messagingTemplate.convertAndSendToUser(row.getUserId().toString(), DESTINATION, body);
 			return true;
 		} catch (Exception e) {

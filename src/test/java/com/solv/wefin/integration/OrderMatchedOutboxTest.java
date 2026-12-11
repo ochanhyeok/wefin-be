@@ -134,6 +134,22 @@ class OrderMatchedOutboxTest extends IntegrationTestBase {
 	}
 
 	@Test
+	void 금액은_double을_거치지_않고_기록한_소수_그대로_나간다() {
+		BigDecimal balance = new BigDecimal("10000000.01");
+		transactionTemplate.executeWithoutResult(status -> eventPublisher.publishEvent(OrderMatchedEvent.ofBuy(
+			userId, OrderType.LIMIT, UUID.randomUUID(), "005930", "삼성전자", 1, PRICE, new BigDecimal("15.5"),
+			balance, OffsetDateTime.now())));
+
+		relay.relayOnce();
+
+		JsonNode body = delivered.get(0);
+		assertThat(body.get("balance").isBigDecimal()).isTrue();
+		assertThat(body.get("balance").decimalValue()).isEqualByComparingTo(balance);
+		assertThat(body.get("balance").toString()).isEqualTo("10000000.01");
+		assertThat(body.get("fee").decimalValue()).isEqualByComparingTo("15.5");
+	}
+
+	@Test
 	void 체결_트랜잭션이_롤백되면_outbox_행도_남지_않는다() {
 		UUID orderNo = facade.buyMarket(accountId, stockId, 1, UUID.randomUUID().toString()).info().order().getOrderNo();
 		jdbcTemplate.execute("DELETE FROM order_matched_outbox");
@@ -261,7 +277,7 @@ class OrderMatchedOutboxTest extends IntegrationTestBase {
 	}
 
 	private OrderMatchedEvent sampleEvent(UUID orderNo) {
-		return OrderMatchedEvent.ofBuy(OrderType.MARKET, orderNo, "005930", "삼성전자", 1, PRICE,
+		return OrderMatchedEvent.ofBuy(userId, OrderType.MARKET, orderNo, "005930", "삼성전자", 1, PRICE,
 			BigDecimal.ZERO, BigDecimal.ZERO, OffsetDateTime.now());
 	}
 
